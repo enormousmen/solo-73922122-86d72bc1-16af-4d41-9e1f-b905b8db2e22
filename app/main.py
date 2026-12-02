@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, validator
 
 from .planner import MAX_REQUESTS_PER_BATCH
-from .store import StoreError
+from .store import LateReportError, NotFoundError, StoreError
 from . import store as store_module
 
 app = FastAPI(
@@ -70,6 +70,13 @@ class PlanIn(BaseModel):
         if len(ids) != len(set(ids)):
             raise ValueError("同一批次中 vm_id 不能重复")
         return v
+
+
+class ConfirmIn(BaseModel):
+    # 可选：启动等待秒数（正整数），从确认成功起计时；不传/为 null 时照旧无期限
+    startup_wait_seconds: Optional[int] = Field(
+        None, ge=1, description="启动等待秒数，正整数；缺省表示该计划无到期回收"
+    )
 
 
 # ---------------- 路由 ----------------
@@ -144,11 +151,28 @@ def cancel_plan(plan_id: str) -> dict:
     "/plans/{plan_id}/confirm",
     summary="确认计划：页已变动则整批退回，否则一次完成搬页和预留",
 )
-def confirm_plan(plan_id: str) -> dict:
+def confirm_plan(plan_id: str, payload: ConfirmIn = ConfirmIn()) -> dict:
     try:
-        view = store.confirm_plan(plan_id)
+        view = store.confirm_plan(
+            plan_id, wait_seconds=payload.startup_wait_seconds
+        )
     except StoreError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     if view["status"] == "rejected":
         raise HTTPException(status_code=409, detail=view["detail"])
     return view
+
+
+@app.post(
+    "/plans/{plan_id}/vms/{vm_id}/boot",
+    summary="虚拟机凭计划号+虚拟机号上报启动（首次须在到期前，重试幂等）",
+)
+def report_boot(plan_id: str, vm_id: str) -> dict:
+    try:
+        return store.report_boot(plan_id, vm_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except LateReportError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except StoreError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))

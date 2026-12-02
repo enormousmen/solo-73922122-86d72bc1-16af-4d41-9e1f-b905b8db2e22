@@ -105,3 +105,58 @@ curl -sS -o /tmp/hugepage_422.json -w 'HTTP %{http_code}\n' \
     ]
   }'
 cat /tmp/hugepage_422.json | j
+
+# ---------- 启动上报与到期回收（独立台账，等待秒数取 2 便于演示） ----------
+echo
+echo "== 10. 重置为 8 页全空闲台账，试算并带 2 秒启动期限确认 =="
+curl -fsS -X POST "$BASE_URL/admin/pages" -H 'Content-Type: application/json' -d '{
+  "pages": [
+    {"pfn": 0}, {"pfn": 1}, {"pfn": 2}, {"pfn": 3},
+    {"pfn": 4}, {"pfn": 5}, {"pfn": 6}, {"pfn": 7}
+  ]
+}' | j
+DEADLINE_PLAN=$(curl -fsS -X POST "$BASE_URL/plans" -H 'Content-Type: application/json' -d '{
+  "move_budget": 0,
+  "requests": [
+    {"vm_id": "vm-a", "size": 2},
+    {"vm_id": "vm-b", "size": 2}
+  ]
+}')
+DPID=$(echo "$DEADLINE_PLAN" | python3 -c 'import sys,json; print(json.load(sys.stdin)["plan_id"])')
+echo "$DEADLINE_PLAN" | j
+curl -fsS -X POST "$BASE_URL/plans/$DPID/confirm" \
+  -H 'Content-Type: application/json' \
+  -d '{"startup_wait_seconds": 2}' | j
+
+echo
+echo "== 11. 查各台启动状态（均为 pending），vm-a 在到期前上报启动 =="
+curl -fsS "$BASE_URL/plans/$DPID" | j
+curl -fsS -X POST "$BASE_URL/plans/$DPID/vms/vm-a/boot" | j
+echo "-- vm-a 重复上报：幂等成功，retry_count 增加，预留继续有效 --"
+curl -fsS -X POST "$BASE_URL/plans/$DPID/vms/vm-a/boot" | j
+
+echo
+echo "== 12. 等待 3 秒越过到期时刻，台账查询触发懒回收 =="
+sleep 3
+echo "-- vm-b 的迟到上报：先触发回收，再返回 409 --"
+curl -sS -w '\nHTTP %{http_code}\n' -X POST "$BASE_URL/plans/$DPID/vms/vm-b/boot" || true
+echo "-- 计划状态 expired：vm-a=started 预留保留，vm-b=reclaimed 整段空闲 --"
+curl -fsS "$BASE_URL/plans/$DPID" | j
+
+echo
+echo "== 13. 回收后的页可被普通申请重新分配；旧回收操作不会动新主人 =="
+curl -fsS -X POST "$BASE_URL/pages/allocate" -H 'Content-Type: application/json' \
+  -d '{"owner": "new-job", "pfn": 2}' | j
+echo "-- 再次到期触发（时间继续流逝）后，pfn2 仍归 new-job --"
+sleep 1
+curl -fsS "$BASE_URL/state" | j
+
+echo
+echo "== 14. 未填期限的确认照旧：无 deadline，启动上报返回 409 =="
+NOPLAN=$(curl -fsS -X POST "$BASE_URL/plans" -H 'Content-Type: application/json' -d '{
+  "move_budget": 0,
+  "requests": [{"vm_id": "vm-c", "size": 2}]
+}')
+NPID=$(echo "$NOPLAN" | python3 -c 'import sys,json; print(json.load(sys.stdin)["plan_id"])')
+curl -fsS -X POST "$BASE_URL/plans/$NPID/confirm" | j
+curl -sS -w '\nHTTP %{http_code}\n' -X POST "$BASE_URL/plans/$NPID/vms/vm-c/boot" || true
